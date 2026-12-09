@@ -1,0 +1,5 @@
+Pillow==12.3.0
+PyYAML==6.0.3
+pystray==0.19.5
+PyInstaller==6.22.2
+pyinstaller-hooks-contrib==2026.7
