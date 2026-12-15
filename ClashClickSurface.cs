@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
@@ -19,20 +20,57 @@ internal static class ClashClickProgram
     [STAThread]
     private static void Main(string[] args)
     {
-        int port, parentId;
+        int port, parentId, clashId;
         string token;
         if (args.Length != 1 || !int.TryParse(args[0], out parentId)
             || !int.TryParse(Console.ReadLine(), out port) || port < 1 || port > 65535
-            || string.IsNullOrEmpty(token = Console.ReadLine())) return;
+            || string.IsNullOrEmpty(token = Console.ReadLine())
+            || !int.TryParse(Console.ReadLine(), out clashId)) return;
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
         catch (EntryPointNotFoundException) { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         using (var context = new ApplicationContext())
         using (var owner = Process.GetProcessById(parentId))
-        using (var overlay = new ClickSurface(owner, port, token, context))
+        using (var overlay = new ClickSurface(owner, port, token, context, clashId))
         {
+            string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs", "ClashBandwidth", "ClashBandwidth.exe");
+            bool installedParent = false;
+            try
+            {
+                // Retain a handle for the life of this instance, even after the
+                // OS removes the parent's PID from the process list.
+                installedParent = owner.Handle != IntPtr.Zero &&
+                    string.Equals(owner.MainModule.FileName, installed, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+            var uptime = Stopwatch.StartNew();
             Application.Run(context);
+            // A normal quit shuts down this surface before the parent. Recover a
+            // crashed parent only for the same live Clash session. Never replay a test.
+            if (installedParent && owner.HasExited &&
+                (uptime.Elapsed.TotalSeconds > 45 || Environment.GetEnvironmentVariable("CVR_SPEED_RECOVERY") != "1"))
+            {
+                try
+                {
+                    using (var clash = Process.GetProcessById(clashId))
+                    {
+                        if (clash.HasExited || !ClickSurface.IsOfficialClash(clash)) return;
+                        var start = new ProcessStartInfo(installed, "background --recover-pid " + clashId) {
+                            UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+                            WorkingDirectory = Path.GetDirectoryName(installed)
+                        };
+                        start.EnvironmentVariables["PYINSTALLER_RESET_ENVIRONMENT"] = "1";
+                        start.EnvironmentVariables["CVR_SPEED_RECOVERY"] = "1";
+                        using (Process.Start(start)) { }
+                    }
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
         }
     }
 }
@@ -85,6 +123,11 @@ internal sealed class ClickSurface : Form
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after,
+        int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
 
     private const string BadgePrefix = "CVRBadge:";
@@ -96,10 +139,13 @@ internal sealed class ClickSurface : Form
     private readonly string token;
     private readonly ApplicationContext context;
     private readonly System.Windows.Forms.Timer timer;
-    private IntPtr foreground, clash;
+    private readonly int clashId;
+    private IntPtr clash;
+    private long nextLookup;
     private volatile Scan latest;
     private Scan shown;
     private int scanning;
+    private long scanStarted;
     private Anchor pressed;
     private Rectangle placement;
     private readonly Font label = new Font("Microsoft YaHei UI", 14, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -108,9 +154,10 @@ internal sealed class ClickSurface : Form
     private long hoverStarted;
     private string hintText;
 
-    public ClickSurface(Process parent, int port, string token, ApplicationContext context)
+    public ClickSurface(Process parent, int port, string token, ApplicationContext context, int clashId = 0)
     {
         this.parent = parent;
+        this.clashId = clashId;
         this.origin = "http://127.0.0.1:" + port;
         this.token = token;
         this.context = context;
@@ -153,31 +200,66 @@ internal sealed class ClickSurface : Form
     {
         if (parent.HasExited) { context.ExitThread(); return; }
         var window = GetForegroundWindow();
-        if (window != foreground)
+        int frontPid;
+        GetWindowThreadProcessId(window, out frontPid);
+        bool active = frontPid == clashId;
+        if (active && window != clash)
         {
             HideButtons();
-            foreground = window;
             clash = IsClash(window) ? window : IntPtr.Zero;
             latest = null;
         }
-        if (clash == IntPtr.Zero || IsIconic(clash)) { HideButtons(); return; }
-        if (Interlocked.CompareExchange(ref scanning, 1, 0) == 0)
+        if (clash == IntPtr.Zero && Stopwatch.GetTimestamp() >= nextLookup)
         {
+            nextLookup = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+            try
+            {
+                using (var app = Process.GetProcessById(clashId))
+                    if (IsOfficialClash(app)) clash = app.MainWindowHandle;
+            }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        }
+        int pid;
+        if (clash == IntPtr.Zero || !IsWindowVisible(clash) || IsIconic(clash)
+            || GetWindowThreadProcessId(clash, out pid) == 0 || pid != clashId)
+        {
+            HideButtons();
+            latest = null;
+            clash = IntPtr.Zero;
+            return;
+        }
+        // A stopped WebView image stream can keep its last frame. Keep the
+        // owned badges fresh when Clash is visible beside another application.
+        if (!active) HideHint();
+        var scan = latest;
+        double age = scan == null ? double.MaxValue : (DateTime.UtcNow - scan.ReadAt).TotalMilliseconds;
+        bool due = scan == null || scan.Owner != clash || age < 0 ||
+            age >= (active ? 115 : scan.Running ? 240 : 1000);
+        if (due && Interlocked.CompareExchange(ref scanning, 1, 0) == 0)
+        {
+            scanStarted = Stopwatch.GetTimestamp();
             var owner = clash;
             ThreadPool.QueueUserWorkItem(delegate {
                 try { latest = Read(owner); }
                 finally { Interlocked.Exchange(ref scanning, 0); }
             });
         }
-        var scan = latest;
-        if (scan == null || scan.Owner != clash || scan.Anchors.Count == 0
-            || (DateTime.UtcNow - scan.ReadAt).TotalMilliseconds > 700)
+        else if (due && Stopwatch.GetTimestamp() - scanStarted > 20 * Stopwatch.Frequency)
+        {
+            // A blocked WebView2 accessibility call cannot be cancelled reliably.
+            // The parent replaces only this surface, leaving any download alone.
+            context.ExitThread();
+            return;
+        }
+        if (scan == null || scan.Owner != clash || scan.Anchors.Count == 0 || age > (active ? 850 : 2200))
         {
             HideButtons();
             return;
         }
         if (!ReferenceEquals(scan, shown)) UpdateButtons(scan);
-        UpdateHint(scan, System.Windows.Forms.Cursor.Position, Stopwatch.GetTimestamp());
+        if (active) UpdateHint(scan, System.Windows.Forms.Cursor.Position, Stopwatch.GetTimestamp());
     }
 
     private static bool IsClash(IntPtr window)
@@ -187,20 +269,22 @@ internal sealed class ClickSurface : Form
         GetWindowThreadProcessId(window, out pid);
         try
         {
-            using (var process = Process.GetProcessById(pid))
-            {
-                string path = process.MainModule.FileName;
-                var roots = new[] { Environment.GetEnvironmentVariable("ProgramFiles"),
-                    Environment.GetEnvironmentVariable("ProgramW6432"),
-                    Environment.GetEnvironmentVariable("LOCALAPPDATA") };
-                return roots.Where(s => !string.IsNullOrEmpty(s)).Any(root =>
-                    string.Equals(path, Path.Combine(root, "Clash Verge", "clash-verge.exe"), StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(path, Path.Combine(root, "Programs", "Clash Verge", "clash-verge.exe"), StringComparison.OrdinalIgnoreCase));
-            }
+            using (var process = Process.GetProcessById(pid)) return IsOfficialClash(process);
         }
         catch (System.ComponentModel.Win32Exception) { return false; }
         catch (InvalidOperationException) { return false; }
         catch (ArgumentException) { return false; }
+    }
+
+    internal static bool IsOfficialClash(Process process)
+    {
+        string path = process.MainModule.FileName;
+        var roots = new[] { Environment.GetEnvironmentVariable("ProgramFiles"),
+            Environment.GetEnvironmentVariable("ProgramW6432"),
+            Environment.GetEnvironmentVariable("LOCALAPPDATA") };
+        return roots.Where(s => !string.IsNullOrEmpty(s)).Any(root =>
+            string.Equals(path, Path.Combine(root, "Clash Verge", "clash-verge.exe"), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, Path.Combine(root, "Programs", "Clash Verge", "clash-verge.exe"), StringComparison.OrdinalIgnoreCase));
     }
 
     private Scan Read(IntPtr owner)
@@ -222,6 +306,7 @@ internal sealed class ClickSurface : Form
             catch (EntryPointNotFoundException) { }
             var cache = new CacheRequest { AutomationElementMode = AutomationElementMode.None };
             cache.Add(AutomationElement.NameProperty);
+            cache.Add(AutomationElement.HelpTextProperty);
             cache.Add(AutomationElement.BoundingRectangleProperty);
             cache.Add(AutomationElement.ControlTypeProperty);
             AutomationElementCollection texts;
@@ -230,7 +315,31 @@ internal sealed class ClickSurface : Form
                 texts = document.FindAll(TreeScope.Descendants, new AndCondition(
                     new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
                     new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
                                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))));
+            }
+            // WebView2 can keep the original stylesheet after the helper restarts.
+            // The title of the name element belongs to the card, unlike a CSS slot.
+            var titles = new Dictionary<Rectangle,string>();
+            foreach (AutomationElement text in texts)
+            {
+                if (text.Cached.ControlType == ControlType.Group && !string.IsNullOrEmpty(text.Cached.HelpText))
+                    titles[ToRectangle(text.Cached.BoundingRectangle)] = text.Cached.HelpText;
+            }
+            string presentation = Request("/card-state", false);
+            string[] state = presentation.Split('\n');
+            if (state.Length < 3 || state[0].Length != 64) return Empty(owner);
+            var badges = new Dictionary<string, SpeedBadge>();
+            var names = new Dictionary<string,string>(StringComparer.Ordinal);
+            string lastUsage = "";
+            foreach (string row in state.Skip(3))
+            {
+                string[] fields = row.Split('\t');
+                if (fields.Length == 2 && fields[0] == "usage") lastUsage = fields[1];
+                if (fields.Length != 6) continue;
+                names[Encoding.UTF8.GetString(Convert.FromBase64String(fields[5]))] = fields[0];
+                badges[fields[0]] = new SpeedBadge(fields[3], ColorTranslator.FromHtml(fields[1]),
+                    ColorTranslator.FromHtml(fields[2]), fields[4]);
             }
             foreach (AutomationElement text in texts)
             {
@@ -248,6 +357,8 @@ internal sealed class ClickSurface : Form
                     int cardHeight;
                     name = NodeAnchor(name, out cardHeight);
                     if (name == null) continue;
+                    name = ResolveCard(text.Cached.Name, name, bounds, titles, names);
+                    if (name == null) continue;
                     double zoom = (double)bounds.Height / cardHeight;
                     if (zoom < 0.6 || zoom > 4 || bounds.Width < BadgeOffset * zoom) continue;
                     bounds = Centered(bounds.Right - (int)Math.Round(BadgeOffset * zoom), bounds, BadgeWidth, BadgeHeight, zoom);
@@ -258,21 +369,6 @@ internal sealed class ClickSurface : Form
             int headerBottom = anchors.Where(a => a.IsGroup).Select(a => a.Bounds.Bottom).DefaultIfEmpty(page.Top).Max();
             anchors.RemoveAll(a => !a.IsGroup && a.Bounds.Top < headerBottom);
             if (anchors.Count == 0) return Empty(owner);
-            var slots = anchors.Where(a => !a.IsGroup).Select(a => a.Name).Distinct();
-            string presentation = Request("/click-state?slots=" + string.Join(",", slots), false);
-            string[] state = presentation.Split('\n');
-            if (state.Length < 3 || state[0].Length != 64) return Empty(owner);
-            var badges = new Dictionary<string, SpeedBadge>();
-            string lastUsage = "";
-            foreach (string row in state.Skip(3))
-            {
-                string[] fields = row.Split('\t');
-                if (fields.Length == 2 && fields[0] == "usage") lastUsage = fields[1];
-                if (fields.Length < 4) continue;
-                badges[fields[0]] = new SpeedBadge(fields[3], ColorTranslator.FromHtml(fields[1]),
-                    ColorTranslator.FromHtml(fields[2]), fields.Length > 4 ? fields[4] : "");
-            }
-            anchors.RemoveAll(a => !a.IsGroup && !badges.ContainsKey(a.Name));
             return new Scan(owner, anchors, state[1] == "running", state[0], state[2], badges, presentation, lastUsage);
         }
         catch (ElementNotAvailableException) { return Empty(owner); }
@@ -281,6 +377,37 @@ internal sealed class ClickSurface : Form
         catch (COMException) { return Empty(owner); }
         catch (ArgumentException) { return Empty(owner); }
         catch (IOException) { return Empty(owner); }
+        catch (FormatException) { return Empty(owner); }
+    }
+
+    internal static string ResolveCard(string text, string slot, Rectangle card,
+        Dictionary<Rectangle,string> titles, Dictionary<string,string> names)
+    {
+        string actual;
+        foreach (var item in titles)
+        {
+            if (!card.Contains(item.Key) || item.Key.Width < 1 || item.Key.Height < 1) continue;
+            var title = item.Value.TrimEnd('\r', '\n');
+            if (!text.StartsWith(title + " ", StringComparison.Ordinal)) continue;
+            return names.TryGetValue(title, out actual) ? actual : null;
+        }
+        // Some WebView2 builds omit title. Only consider complete name tokens.
+        int marker = text.LastIndexOf(BadgePrefix, StringComparison.Ordinal);
+        if (marker <= 0) return null;
+        string prefix = text.Substring(0, marker).TrimEnd();
+        if (names.TryGetValue(prefix, out actual)) return actual;
+        var matches = names.Keys.Where(n => prefix.StartsWith(n + " ", StringComparison.Ordinal))
+            .OrderByDescending(n => n.Length);
+        foreach (string name in matches)
+        {
+            var info = prefix.Substring(name.Length + 1).Split(' ');
+            if (!info.Skip(1).All(t => t == "UDP" || t == "XUDP" || t == "TFO" || t == "MPTCP" || t == "SMUX"))
+                continue;
+            // A partial numeric name is not proof of identity.
+            if (names[name] == slot || (info[0].Length > 0 && char.IsLetter(info[0][0])))
+                return names[name];
+        }
+        return null;
     }
 
     private static bool IsProxyPage(AutomationElement document)
@@ -344,7 +471,13 @@ internal sealed class ClickSurface : Form
             Region = region;
             if (previous != null) previous.Dispose();
         }
-        if (!Visible) Show(new WindowRef(scan.Owner));
+        if (!Visible)
+        {
+            IntPtr previousWindow = GetWindow(scan.Owner, 3); // GW_HWNDPREV
+            Show(new WindowRef(scan.Owner));
+            if (previousWindow != IntPtr.Zero && previousWindow != Handle && GetForegroundWindow() != scan.Owner)
+                SetWindowPos(Handle, previousWindow, 0, 0, 0, 0, 0x0013); // retain owner's z-order
+        }
         if (!sameContent || !sameArea) Invalidate();
     }
 
@@ -463,6 +596,7 @@ internal sealed class ClickSurface : Form
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left || shown == null) return;
+        if (GetForegroundWindow() != shown.Owner && !SetForegroundWindow(shown.Owner)) return;
         var point = PointToScreen(e.Location);
         pressed = shown.Anchors.Find(a => a.Bounds.Contains(point));
         HideHint();

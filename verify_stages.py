@@ -1,4 +1,5 @@
 """Exercise the same one-click and node endpoints as the Clash buttons."""
+from base64 import b64decode
 from collections import defaultdict
 from contextlib import contextmanager
 import http.client
@@ -53,7 +54,7 @@ class FixtureCore:
 
 
 @contextmanager
-def fixture(count, unavailable, *, later_batch_faster=False):
+def fixture(count, unavailable, *, later_batch_faster=False, inactive=0):
     nodes = tuple(engine.Node(f'节点-{i}', None) for i in range(1, count + 1))
     profile = SimpleNamespace(
         name='测试订阅',
@@ -71,7 +72,8 @@ def fixture(count, unavailable, *, later_batch_faster=False):
 
     with TemporaryDirectory() as folder, patch.multiple(
         companion, RESULTS=Path(folder) / 'results.json',
-    ), patch.multiple(engine, connect_clash=lambda: profile, cached_node_names=lambda _: [], test_core=fixture_core):
+    ), patch.multiple(engine, connect_clash=lambda: profile, cached_scopes=lambda _: [],
+                      cached_node_names=lambda _: [f'旧节点-{i}' for i in range(inactive)], test_core=fixture_core):
         server = companion.ThreadingHTTPServer((engine.LOCALHOST, 0), companion.BaseHTTPRequestHandler)
         port = server.server_address[1]
         app = companion.Companion({'port': port, 'command': 'verify', 'display': 'fixture'})
@@ -115,6 +117,22 @@ def describe_rounds(status):
 
 
 def main():
+    with fixture(9, set(), inactive=265) as (core, request, finish, scope):
+        finish('/silent-run')
+        stale = request('GET', '/click-state?slots=0,1,2,3,4,5,6,7,8')
+        assert 'MB/s' not in stale
+        def cards():
+            lines = request('GET', '/card-state').splitlines()[3:]
+            fields = [line.split('\t') for line in lines if not line.startswith('usage\t')]
+            return {b64decode(row[5]).decode(): row for row in fields}
+        current = cards()
+        assert len(current) == 9
+        slot = current['节点-6'][0]
+        assert slot == '270' and 'MB/s' in current['节点-6'][3] and '初筛' in current['节点-6'][4]
+        finish('/node/' + slot + '/' + scope)
+        assert core.started[8_000_000] == {'节点-6'} and '单测' in cards()['节点-6'][4]
+        print('旧页面编号失配时，9 个节点按名称回填且单测命中正确节点')
+
     with fixture(8, set()) as (core, _, finish, _):
         status = finish('/silent-run')
         assert describe_rounds(status) == [('初筛', 8, 8, 8), ('复测', 3, 3, 3)], status

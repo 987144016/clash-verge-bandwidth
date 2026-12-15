@@ -19,13 +19,25 @@ import windows_clash
 TITLE = 'Clash 下载测速安装'
 HELPER = 'ClashBandwidth.exe'
 STARTUP = 'StartWithClash.bat'
+# Clash waits for the script before starting its WebView. Give the stylesheet
+# listener a bounded head start without waiting for the proxy core itself.
+STARTUP_PS = (
+    "$ErrorActionPreference='Stop'; "
+    "$exe=Join-Path $env:LOCALAPPDATA 'Programs\\ClashBandwidth\\ClashBandwidth.exe'; "
+    "$cfg=Join-Path $env:LOCALAPPDATA 'ClashBandwidth\\settings.json'; "
+    "$port=(Get-Content -LiteralPath $cfg -Raw | ConvertFrom-Json).port; "
+    "$child=Start-Process -FilePath $exe -ArgumentList background -WindowStyle Hidden -PassThru; "
+    "$clock=[Diagnostics.Stopwatch]::StartNew(); "
+    "while (!$child.HasExited -and $clock.ElapsedMilliseconds -lt 7000) { "
+    "$tcp=New-Object Net.Sockets.TcpClient; "
+    "try { if ($tcp.ConnectAsync('127.0.0.1',[int]$port).Wait(200) -and $tcp.Connected) { break } } "
+    "catch {} finally { $tcp.Dispose() }; Start-Sleep -Milliseconds 100 }"
+)
 STARTUP_CONTENT = (
     '@echo off\r\n'
     'setlocal\r\n'
-    'set "CLASH_BANDWIDTH_EXE=%~dp0ClashBandwidth.exe"\r\n'
     '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
-    '-NoProfile -NonInteractive -Command "Start-Process -FilePath $env:CLASH_BANDWIDTH_EXE '
-    '-ArgumentList background -WindowStyle Hidden"\r\n'
+    f'-NoProfile -NonInteractive -Command "{STARTUP_PS}"\r\n'
 ).encode('ascii')
 SPEED_IMPORT = re.compile(
     r'(?m)^[ \t]*@import[ \t]+url\("http://127\.0\.0\.1:[0-9]+/[0-9a-f]{28}/nodes\.css"\);[ \t]*(?:\r?\n|$)'

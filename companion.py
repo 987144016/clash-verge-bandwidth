@@ -1,4 +1,5 @@
 import argparse
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -254,7 +255,7 @@ class Display:
         kind = 'screen' if phase in {'初筛', '复筛'} or phase.endswith('轮') else 'result'
         return speed, kind
 
-    def click_labels(self, indexes):
+    def click_labels(self, indexes=None):
         with self.changed:
             if self.profile is None:
                 return '', [], None
@@ -262,6 +263,9 @@ class Display:
             names = self.saved['slots']
             active = {n.name for n in self.profile.nodes}
             rows = self.saved['profiles'].get(scope, {})
+            named = indexes is None
+            if named:
+                indexes = range(len(names))
             labels = []
             for index in indexes:
                 if index >= len(names) or names[index] not in active:
@@ -276,6 +280,17 @@ class Display:
                     if previous := row.get('last_success'):
                         stamp = (previous.get('time') or '').replace('T', ' ')[:19]
                         entry += f" · 上次成功 {previous['mbps']:.2f} MB/s {stamp}"
+                if named:
+                    if kind not in {'error', 'previous'}:
+                        entry += '\t'
+                    if row and kind != 'waiting':
+                        stamp = (row.get('time') or '').replace('T', ' ')[:19]
+                        entry += (' · ' if kind in {'error', 'previous'} else '') + stamp
+                        if row.get('round'):
+                            entry += ' · ' + row['round']
+                        if row.get('mbps') is not None and not row.get('complete'):
+                            entry += ' · 限时样本'
+                    entry += '\t' + b64encode(names[index].encode()).decode('ascii')
                 labels.append(entry)
             return scope, labels, self.saved['last_batches'].get(scope)
 
@@ -516,14 +531,15 @@ def handler_for(app):
             elif self.path == '/status' and self.authorized():
                 status = {**app.status, 'clash_pid': app.clash_pid}
                 self.send_data('application/json', json.dumps(status, ensure_ascii=False).encode())
-            elif (self.path == '/click-state' or self.path.startswith('/click-state?slots=')) and self.authorized():
+            elif (self.path in {'/card-state', '/click-state'} or self.path.startswith('/click-state?slots=')) and self.authorized():
                 state = app.status
                 progress = f"{state.get('phase', '')} {state['done']}/{state['total']}" if state['total'] else '准备'
                 parts = self.path.partition('=')[2].split(',')[:250]
                 indexes = [int(part) for part in parts if len(part) <= 8 and part.isascii() and part.isdecimal()]
-                scope, labels, last = app.display.click_labels(indexes)
+                scope, labels, last = app.display.click_labels(None if self.path == '/card-state' else indexes)
                 if last:
-                    labels.append(f"usage\t上次测速下载 {last['downloaded_bytes'] / 1e6:.1f} MB")
+                    stamp = (last.get('time') or '').replace('T', ' ')[:19]
+                    labels.append(f"usage\t上次测速下载 {last['downloaded_bytes'] / 1e6:.1f} MB · {stamp}")
                 self.send_data('text/plain; charset=utf-8', '\n'.join([scope, state['state'], progress, *labels]).encode())
             else:
                 self.send_error(404)
@@ -608,19 +624,69 @@ def command(config, action):
         client.close()
 
 
-def open_click_surface(config):
+def lifecycle_note(event):
+    """Keep local start/stop diagnostics without nodes, auth, or request data."""
+    if not getattr(sys, 'frozen', False):
+        return
+    try:
+        log = DATA / 'lifecycle.log'
+        if log.exists() and log.stat().st_size >= 65536:
+            log.replace(DATA / 'lifecycle.previous.log')
+        with log.open('a', encoding='utf-8') as output:
+            print(datetime.now().astimezone().isoformat(timespec='seconds'), os.getpid(), event, file=output)
+    except OSError:
+        pass
+
+
+def open_click_surface(config, clash_pid):
     base = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
     binary = base / 'ClashClickSurface.exe'
     if not binary.is_file():
         return None
     process = subprocess.Popen([str(binary), str(os.getpid())], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-    with process.stdin as pipe:
-        pipe.write(f"{config['port']}\n{config['command']}\n".encode('ascii'))
+    try:
+        with process.stdin as pipe:
+            pipe.write(f"{config['port']}\n{config['command']}\n{clash_pid}\n".encode('ascii'))
+    except OSError:
+        if process.poll() is None:
+            process.terminate()
+        raise
     return process
 
 
+class SurfaceSupervisor:
+    def __init__(self, config, clash_pid):
+        self.config = config
+        self.clash_pid = clash_pid
+        self.child = None
+        self.next_check = 0
+
+    def check(self, now):
+        if now < self.next_check:
+            return
+        self.next_check = now + 1
+        if self.child is not None:
+            code = self.child.poll()
+            if code is None:
+                return
+            lifecycle_note(f'surface exited ({code}), restarting')
+            self.child = None
+        self.next_check = now + 4
+        try:
+            self.child = open_click_surface(self.config, self.clash_pid)
+        except OSError:
+            lifecycle_note('surface launch failed')
+            self.next_check = now + 30
+
+    def close(self):
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            self.child.wait(timeout=4)
+
+
 def desktop(app, server, start_action, owner):
+    lifecycle_note(f'start owner={owner.pid} action={start_action}')
     root = tk.Tk()
     root.withdraw()
     root.title(APP_NAME)
@@ -673,10 +739,13 @@ def desktop(app, server, start_action, owner):
                 root.deiconify()
                 root.lift()
             if event == 'quit':
+                lifecycle_note('owner closed' if owner.finished() else 'quit requested')
                 app.quit.set()
                 app.stop.set()
                 root.destroy()
                 return
+        if not app.quit.is_set() and not owner.finished():
+            surface.check(time.monotonic())
         view = app.status
         if view is not previous:
             previous = view
@@ -700,7 +769,7 @@ def desktop(app, server, start_action, owner):
     threading.Thread(target=app.watch, daemon=True).start()
     threading.Thread(target=windows_hotkey.watch_hotkeys,
                      args=(app.quit, lambda selection: app.run(False, selection, toggle=True)), daemon=True).start()
-    click_surface = open_click_surface(app.config)
+    surface = SurfaceSupervisor(app.config, owner.pid)
     if start_action in {'run', 'silent-run', 'selected'}:
         app.run(start_action == 'run', 'selected' if start_action == 'selected' else 'group')
     elif start_action == 'show':
@@ -711,17 +780,16 @@ def desktop(app, server, start_action, owner):
     finally:
         app.quit.set()
         app.stop.set()
+        surface.close()
         owner_watcher.join(1)
         with app.display.changed:
             app.display.notify()
         server.shutdown()
         server.server_close()
         tray.stop()
-        if click_surface and click_surface.poll() is None:
-            click_surface.terminate()
-            click_surface.wait(timeout=4)
         if app.worker:
             app.worker.join(10)
+        lifecycle_note('stopped')
 
 
 def start_for_owner(config, action, owner):
@@ -754,9 +822,11 @@ def start_for_owner(config, action, owner):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--recover-pid', type=int)
     parser.add_argument('action', nargs='?', default='selected',
                         choices=('run', 'background', 'silent-run', 'selected', 'show', 'status', 'stop', 'quit', 'prepare'))
-    action = parser.parse_args().action
+    args = parser.parse_args()
+    action = args.action
     config = settings()
     if action == 'prepare':
         return
@@ -768,6 +838,10 @@ def main():
     owner = windows_clash.find_clash_owner()
     if owner is not None:
         with owner:
+            if args.recover_pid is not None:
+                if owner.pid != args.recover_pid or action != 'background':
+                    return
+                lifecycle_note('recovering after unexpected exit')
             start_for_owner(config, action, owner)
 
 

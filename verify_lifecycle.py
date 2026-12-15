@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import companion
 import engine
@@ -48,12 +48,28 @@ def verify_owner_exit(config):
 
 
 def main():
+    # A missing UI child must be replaced, without starting another test.
+    failed, running = Mock(), Mock()
+    failed.poll.return_value = 1
+    running.poll.return_value = None
+    with patch.object(companion, 'open_click_surface', side_effect=[failed, running]) as spawn, patch.object(
+            companion, 'lifecycle_note', create=True):
+        supervisor = companion.SurfaceSupervisor({}, 100)
+        supervisor.check(0)
+        supervisor.check(0.1)
+        assert spawn.call_count == 1
+        supervisor.check(6)
+        supervisor.check(12)
+        assert spawn.call_count == 2
+        supervisor.close()
+        running.terminate.assert_called_once()
+
     with socket.socket() as reservation:
         reservation.bind((engine.LOCALHOST, 0))
         port = reservation.getsockname()[1]
     config = {'port': port, 'display': 'fixture', 'command': 'fixture'}
     with TemporaryDirectory() as folder, patch.multiple(
-        companion, RESULTS=Path(folder) / 'results.json', open_click_surface=lambda _: None,
+        companion, RESULTS=Path(folder) / 'results.json', open_click_surface=lambda *_: None,
     ), patch.multiple(engine, cached_node_names=lambda _: [], cached_scopes=lambda _: []), patch.object(
         companion.Companion, 'refresh', lambda self: None,
     ), patch.object(companion.pystray, 'Icon'), patch.object(
