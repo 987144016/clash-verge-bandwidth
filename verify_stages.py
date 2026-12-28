@@ -25,6 +25,7 @@ class FixtureCore:
         self.downloaded_bytes = 0
         self.running = defaultdict(int)
         self.peaks = defaultdict(int)
+        self.start_barriers = {}
         self.lock = threading.Lock()
 
     def measure(self, name, stop, size, seconds, **options):
@@ -34,6 +35,14 @@ class FixtureCore:
             self.completed_before_start[size].append(self.completed[size])
             self.running[size] += 1
             self.peaks[size] = max(self.peaks[size], self.running[size])
+            # The grouped refinement cases below deliberately exercise ten
+            # workers. Hold their first ten samples together so a busy test
+            # machine cannot make the scheduler start a replacement early.
+            barrier = None
+            if size in {1_000_000, 2_000_000} and len(self.started[size]) <= 10:
+                barrier = self.start_barriers.setdefault(size, threading.Barrier(10))
+        if barrier:
+            barrier.wait(timeout=2)
         try:
             node = int(name.split('-')[-1])
             if stop.wait(0.07 if node == 50 else 0.022):

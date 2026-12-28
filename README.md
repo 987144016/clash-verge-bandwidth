@@ -2,6 +2,8 @@
 
 在 Windows 版 Clash Verge Rev 的「代理」页里，把实测下载速率显示在节点延迟旁边。点击速度可单测一个节点，「一键测速」可批量测当前订阅。
 
+这是面向 Clash Verge Rev 的非官方扩展，与 Clash Verge Rev、Mihomo 和测速服务提供方没有隶属关系。
+
 ## 安装和使用
 
 1. 在 Windows x64 上安装并打开一次 Clash Verge Rev，再下载 [ClashBandwidthSetup.exe](https://github.com/987144016/clash-verge-bandwidth/releases/latest)。
@@ -50,3 +52,7 @@ py -3.13 -m venv .venv
 ```
 
 实际安装后，从 Clash「代理」页单测一个可用节点，确认速率显示在延迟旁边。退出再打开 Clash，检查记录回填和一键入口。
+
+## 开源许可
+
+本项目采用 MIT License，详见 [LICENSE](LICENSE)。
